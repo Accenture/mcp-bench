@@ -111,14 +111,14 @@ class ConnectionManager:
     async def __aexit__(
         self, 
         exc_type: Optional[type], 
-        exc_val: Optional[Exception], 
+        exc_val: Optional[BaseException], 
         exc_tb: Optional[Any]
     ) -> bool:
         """Exit the async context and clean up all connections.
         
         Ensures all server connections are properly closed, even if errors occur
-        during cleanup. Handles CancelledError gracefully as it's expected during
-        asyncio shutdown.
+        during cleanup. Re-raises CancelledError after clearing state so
+        cooperative cancellation propagates cleanly.
         
         Args:
             exc_type: Type of exception that occurred, if any
@@ -132,8 +132,8 @@ class ConnectionManager:
             try:
                 await self.server_manager.close_all_connections()
             except asyncio.CancelledError:
-                # Ignore cancel error, this is normal behavior during asyncio cleanup
-                logger.debug("Ignoring CancelledError during connection cleanup")
+                logger.debug("CancelledError during connection cleanup; propagating cancellation")
+                raise
             except Exception as e:
                 # Other errors only logged, not raised
                 logger.error(f"ERROR in connection cleanup: {e}")
@@ -198,7 +198,7 @@ class BenchmarkRunner:
         self.concurrent_summarization = concurrent_summarization if concurrent_summarization is not None else config_loader.is_concurrent_summarization_enabled()
         self.use_fuzzy_descriptions = use_fuzzy_descriptions if use_fuzzy_descriptions is not None else config_loader.use_fuzzy_descriptions()
         self.enable_concrete_description_ref = config_loader.is_concrete_description_ref_enabled()
-        self.commands_config = None
+        self.commands_config = {}
         
         # Track current cumulative metrics for error handling
         self.last_cumulative_metrics = {}
@@ -540,40 +540,9 @@ class BenchmarkRunner:
                                 'error': f'Task timed out after {max_retries} attempts',
                                 'execution_time': timeout_seconds * max_retries
                             }
-                    except asyncio.CancelledError:
-                        logger.warning(f"Task {task_id} was cancelled (likely due to server crash) on attempt {attempt + 1}")
-                        
-                        if attempt < max_retries - 1:
-                            logger.info(f"Will retry task {task_id} with fresh connection after cancellation...")
-                            await asyncio.sleep(config_loader.get_retry_delay())
-                            continue
-                        else:
-                            return {
-                                'task_id': task_id,
-                                'server_name': task_execution_info['server_name'],
-                                'model_name': model_name,
-                                'status': 'failed',
-                                'error': 'Task cancelled due to server crash or connection loss',
-                                'execution_time': time.time() - start_time
-                            }
                 
                 # ConnectionManager will automatically clean up connections when exiting the with block
                 
-            except asyncio.CancelledError as e:
-                logger.warning(f"Task {task_id} execution was cancelled (server crash or connection lost) on attempt {attempt + 1}")
-                if attempt < max_retries - 1:
-                    logger.info(f"Will retry task {task_id} with fresh connection after cancellation...")
-                    await asyncio.sleep(config_loader.get_retry_delay())
-                    continue
-                else:
-                    return {
-                        'task_id': task_id,
-                        'server_name': task_execution_info['server_name'],
-                        'model_name': model_name,
-                        'status': 'failed',
-                        'error': 'Task cancelled due to server crash or connection loss',
-                        'execution_time': time.time() - start_time
-                    }
             except Exception as e:
                 logger.error(f"Error executing task {task_id} with model {model_name} on attempt {attempt + 1}: {e}")
                 import traceback
@@ -862,13 +831,14 @@ class BenchmarkRunner:
         resident_server_names = ["Time MCP"]
         existing_server_names = [cfg['name'] for cfg in server_configs]
         
-        for resident_name in resident_server_names:
-            if resident_name not in existing_server_names and resident_name in self.commands_config:
-                resident_config = self.map_server_name_to_config(resident_name, self.commands_config)
-                if resident_config:
-                    all_server_configs.append(resident_config)
-                    existing_server_names.append(resident_name)
-                    logger.info(f"Added resident server: {resident_name}")
+        if self.commands_config:
+            for resident_name in resident_server_names:
+                if resident_name not in existing_server_names and resident_name in self.commands_config:
+                    resident_config = self.map_server_name_to_config(resident_name, self.commands_config)
+                    if resident_config:
+                        all_server_configs.append(resident_config)
+                        existing_server_names.append(resident_name)
+                        logger.info(f"Added resident server: {resident_name}")
         
         # Add distraction servers if enabled
         if self.enable_distraction_servers and self.commands_config:
@@ -924,9 +894,9 @@ class BenchmarkRunner:
         tasks = await self.load_tasks()
         servers_info = await self.load_server_configs()
         
-        # Load commands configuration for distraction servers
+        # Load commands configuration (used for resident and distraction servers)
+        self.commands_config = await self.load_commands_config()
         if self.enable_distraction_servers:
-            self.commands_config = await self.load_commands_config()
             logger.info(f"Distraction servers enabled: will connect {self.distraction_count} additional servers")
         else:
             logger.info("Distraction servers disabled")
